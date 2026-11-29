@@ -11,6 +11,21 @@ import type { McpServerConfig } from './mcp';
 
 const main = async () => {
   try {
+    if (inputs.codexWorkspaceWrite) {
+      const prompt = inputs.prompt;
+      if (!prompt) throw new Error('Set `prompt` for Codex workspace-write runs.');
+
+      const agent = await getAgent();
+      try {
+        const restoration = await agent.bootstrap({ mcpServers: [] });
+        await agent.run(prompt, restoration);
+      } finally {
+        await Promise.allSettled([agent.teardown()]);
+      }
+
+      return;
+    }
+
     const mcpServers: McpServerConfig[] = [];
 
     const [trustedCollaborators, tokenActor, agent] = await Promise.all([
@@ -29,11 +44,15 @@ const main = async () => {
         mcpServers.push(await githubMcpServer.start());
       }
 
-      const { resumed } = await agent.bootstrap({
+      const restoration = await agent.bootstrap({
         mcpServers,
       });
 
-      await agent.run(buildPrompt({ resumed, trustedCollaborators, tokenActor }));
+      await agent.run(buildPrompt({
+        resumed: restoration.resumed && isIssueOrPullRequest(),
+        trustedCollaborators,
+        tokenActor,
+      }), restoration);
     } finally {
       await Promise.allSettled([
         githubMcpServer.stop(),
@@ -45,7 +64,7 @@ const main = async () => {
 
     setFailed(`sudden-agent failed: ${message}`);
 
-    if (isIssueOrPullRequest()) {
+    if (!inputs.codexWorkspaceWrite && isIssueOrPullRequest()) {
       await postErrorComment();
     }
   }

@@ -34,6 +34,24 @@ export const inputs = {
   get resume(): boolean {
     return getInput('resume').toLowerCase() === 'true';
   },
+  get resumeScope(): string | undefined {
+    return getInput('resume_scope') || undefined;
+  },
+  get codexSessionId(): string | undefined {
+    return getInput('codex_session_id') || undefined;
+  },
+  get codexOutputSchema(): string | undefined {
+    return getInput('codex_output_schema') || undefined;
+  },
+  get codexOutputFile(): string | undefined {
+    return getInput('codex_output_file') || undefined;
+  },
+  get codexWorkspaceWrite(): boolean {
+    return getInput('codex_workspace_write').toLowerCase() === 'true';
+  },
+  get codexNetworkAccess(): boolean {
+    return getInput('codex_network_access').toLowerCase() === 'true';
+  },
   get sudo(): boolean {
     return getInput('sudo').toLowerCase() === 'true';
   },

@@ -22,6 +22,8 @@ Sessions persist per issue and pull request, so the agent picks up where it left
 
 This makes iterative work practical: the agent remembers what it already covered, reacts to changes, and stays consistent throughout the process.
 
+For `schedule` and `workflow_dispatch`, set `resume: true` to keep a Codex session for the workflow. Sessions are scoped to the workflow name, file, ref, and job within the repository. Set `resume_scope` to run independent streams in the same job. The action checks the producing workflow and ref before restoring each session. Use a fresh workflow run when a previous attempt already uploaded an artifact under the same name.
+
 ## Action inputs
 
 | Input | Required | Description |
@@ -34,10 +36,18 @@ This makes iterative work practical: the agent remembers what it already covered
 | `model` | no | Agent model override (for Codex, append reasoning effort and service tier with `/`, e.g. `gpt-5.6-sol/xhigh/fast`). |
 | `prompt` | no | Additional instructions for the agent. |
 | `resume` | no | Enable session persistence. Default: `false`. |
+| `resume_scope` | no | Separate a scheduled or manually dispatched session into its own stream. Use letters, digits, dots, hyphens, or underscores. |
+| `codex_session_id` | no | Require a specific Codex session UUID. With workflow resume enabled, a missing or mismatched artifact fails the run. Without it, the session must already be present in Codex's local session directory. |
+| `codex_output_schema` | no | Path to a JSON Schema for the final Codex message. Set together with `codex_output_file`. |
+| `codex_output_file` | no | Path for the final structured response. Set together with `codex_output_schema`. Relative paths resolve from the workspace. Absolute paths must be within the workspace or `RUNNER_TEMP`. |
+| `codex_workspace_write` | no | Run the supplied `prompt` directly in Codex's workspace-write sandbox. The action omits GitHub tools and token inputs from that Codex process. The current `prompt` is used on each run. Default: `false`. |
+| `codex_network_access` | no | Enable outbound shell network access when `codex_workspace_write` is enabled. Default: `false`. |
 | `sudo` | no | Disable sandbox; allow write + network access. Default: `false`. |
 
 - Session persistence requires the `actions: read` permission to download artifacts.
 - Artifact retention is controlled by your repo/org settings (see [Workflow Artifacts](https://docs.github.com/en/actions/concepts/workflows-and-actions/workflow-artifacts)).
+
+The `codex_session_id` output identifies the thread when using structured output, workspace-write, explicit resume, or workflow resume. Scheduled and manually dispatched runs with `resume: true` also return `codex_session_artifact_id` and `codex_session_artifact_name` after GitHub confirms the upload. These modes keep Codex's event transcript out of the action log.
 
 ## Configuring the agent
 
@@ -95,10 +105,11 @@ Note: GitHub blocks `GITHUB_TOKEN` from updating workflow files in `.github/work
 ## Security
 
 - The `GITHUB_TOKEN` is held by the action process and is not exposed directly to the agent.
-- The action refuses to run unless the triggering `github.actor` has write access to the repo.
+- GitHub automation mode requires a trusted triggering actor. Workspace-write mode runs the caller's prompt without the GitHub tools and collaborator checks, so limit its workflow triggers to trusted callers.
 - GitHub side effects are constrained by the workflow `permissions` you grant to `GITHUB_TOKEN`.
 - By default, `GITHUB_TOKEN` is scoped to the repository running the workflow: it cannot write to other repositories unless you supply a broader token with cross-repo access.
-- Agents run in `read-only` sandbox mode: they can read files but cannot write to disk or access the network, even from shell commands.
+- Agents run in `read-only` sandbox mode by default. Workspace-write mode allows local edits and inherits essential process variables. With network access enabled, it also inherits AWS session credentials supplied by the workflow.
+- In workspace-write workflows, set `persist-credentials: false` on `actions/checkout` to keep checkout credentials out of the workspace.
 - In non-`sudo` Codex mode on GitHub-hosted Linux runners, this action prepares Codex sandboxing by enabling unprivileged user namespaces and clearing Ubuntu's AppArmor user namespace gate for the rest of the job.
 - Use clear, scoped prompts and least-privilege permissions.
 - Agents can make mistakes, so scope triggers carefully and keep permissions minimal before enabling.

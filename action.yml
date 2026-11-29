@@ -42,10 +42,38 @@ inputs:
   resume:
     description: Enable session resume across runs
     required: false
+  resume_scope:
+    description: Optional session stream for scheduled and manually dispatched workflow runs
+    required: false
+  codex_session_id:
+    description: Require this exact Codex session ID when resuming
+    required: false
+  codex_output_schema:
+    description: Path to the JSON Schema for the last Codex message (requires codex_output_file)
+    required: false
+  codex_output_file:
+    description: Path where Codex writes its structured last message (requires codex_output_schema)
+    required: false
+  codex_workspace_write:
+    description: Use the caller prompt and Codex workspace-write sandbox without GitHub tools
+    required: false
+    default: "false"
+  codex_network_access:
+    description: Allow shell network access in the Codex workspace-write sandbox
+    required: false
+    default: "false"
   sudo:
     description: Disable sandbox; allow write + network access for the agent
     required: false
     default: "false"
+
+outputs:
+  codex_session_id:
+    description: Session ID reported by Codex when using structured output, explicit resume, workspace-write, or workflow resume
+  codex_session_artifact_id:
+    description: ID returned by GitHub after uploading a scheduled or manually dispatched Codex session
+  codex_session_artifact_name:
+    description: Name of the uploaded scheduled or manually dispatched Codex session artifact
 
 runs:
   using: node24
