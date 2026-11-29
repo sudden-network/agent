@@ -90410,8 +90410,8 @@ exports.run = exports.teardown = exports.bootstrap = exports.parseModelInput = e
 const fs_1 = __importDefault(__nccwpck_require__(79896));
 const os_1 = __importDefault(__nccwpck_require__(70857));
 const path_1 = __importDefault(__nccwpck_require__(16928));
-const github_1 = __nccwpck_require__(84903);
 const artifacts_1 = __nccwpck_require__(19495);
+const context_1 = __nccwpck_require__(67015);
 const exec_1 = __nccwpck_require__(93789);
 const input_1 = __nccwpck_require__(55404);
 const error_1 = __nccwpck_require__(83294);
@@ -90422,11 +90422,12 @@ const CODEX_DIR = path_1.default.join(os_1.default.homedir(), '.codex');
 const CODEX_CONFIG_PATH = path_1.default.join(CODEX_DIR, 'config.toml');
 const CODEX_AUTH_PATH = path_1.default.join(CODEX_DIR, 'auth.json');
 const CODEX_SESSIONS_PATH = path_1.default.join(CODEX_DIR, 'sessions');
+const SESSION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const ensureDir = (dir) => fs_1.default.mkdirSync(dir, { recursive: true });
 const shouldResume = () => {
     if (!input_1.inputs.resume)
         return false;
-    return Boolean(github_1.context.payload.issue || github_1.context.payload.pull_request);
+    return (0, context_1.isIssueOrPullRequest)() || (0, context_1.isWorkflowSessionEvent)();
 };
 const buildConfig = (mcpServers) => [
     'cli_auth_credentials_store = "file"',
@@ -90441,18 +90442,56 @@ const writeCodexConfig = (mcpServers) => {
     ensureDir(CODEX_DIR);
     fs_1.default.writeFileSync(CODEX_CONFIG_PATH, (0, exports.buildConfig)(mcpServers));
 };
+const listRollouts = (root) => fs_1.default.readdirSync(root, { recursive: true, withFileTypes: true }).flatMap((file) => {
+    if (!file.isFile() || !file.name.startsWith('rollout-') || !file.name.endsWith('.jsonl'))
+        return [];
+    const id = file.name.slice(-42, -6);
+    if (!SESSION_ID.test(id))
+        return [];
+    return [{ id: id.toLowerCase(), filePath: path_1.default.join(file.parentPath, file.name) }];
+});
+const restoreWorkflowSession = async () => {
+    const scope = (0, artifacts_1.getWorkflowSessionScope)();
+    const directory = fs_1.default.mkdtempSync(path_1.default.join(os_1.default.tmpdir(), 'sudden-agent-session-'));
+    const expected = input_1.inputs.codexSessionId?.toLowerCase();
+    try {
+        const artifact = await (0, artifacts_1.downloadLatestArtifact)(directory, scope);
+        if (!artifact) {
+            if (expected)
+                throw new Error('No trusted artifact was found for the requested Codex session.');
+            (0, core_1.info)('No previous session found');
+            return { resumed: false };
+        }
+        const rollouts = listRollouts(directory);
+        if (rollouts.length !== 1)
+            throw new Error('The Codex session artifact must contain exactly one rollout.');
+        const [rollout] = rollouts;
+        if (expected && rollout.id !== expected)
+            throw new Error('The Codex session artifact does not match the requested session.');
+        const destination = path_1.default.join(CODEX_SESSIONS_PATH, path_1.default.relative(directory, rollout.filePath));
+        ensureDir(path_1.default.dirname(destination));
+        fs_1.default.copyFileSync(rollout.filePath, destination);
+        (0, core_1.info)('Restored previous session');
+        return { resumed: true, restoredSessionId: rollout.id };
+    }
+    finally {
+        fs_1.default.rmSync(directory, { recursive: true, force: true });
+    }
+};
 const restoreSession = async () => {
     if (!shouldResume())
-        return false;
+        return { resumed: false };
     ensureDir(CODEX_SESSIONS_PATH);
     try {
+        if ((0, context_1.isWorkflowSessionEvent)())
+            return await restoreWorkflowSession();
         if (await (0, artifacts_1.downloadLatestArtifact)(CODEX_SESSIONS_PATH)) {
             (0, core_1.info)('Restored previous session');
-            return true;
+            return { resumed: true };
         }
         else {
             (0, core_1.info)('No previous session found');
-            return false;
+            return { resumed: false };
         }
     }
     catch (error) {
@@ -90464,6 +90503,8 @@ const restoreSession = async () => {
 };
 const persistSession = async () => {
     if (!shouldResume())
+        return;
+    if ((0, context_1.isWorkflowSessionEvent)())
         return;
     await (0, artifacts_1.uploadArtifact)(CODEX_SESSIONS_PATH);
 };
@@ -90555,15 +90596,80 @@ const parseModelInput = (value) => {
     };
 };
 exports.parseModelInput = parseModelInput;
+const resolveOutputPath = (value) => {
+    const workspace = process.env.GITHUB_WORKSPACE ?? process.cwd();
+    const outputPath = path_1.default.resolve(workspace, value);
+    const roots = [workspace, process.env.RUNNER_TEMP];
+    const allowed = roots.some((root) => {
+        if (!root)
+            return false;
+        const relative = path_1.default.relative(root, outputPath);
+        return relative !== '' && relative !== '..' && !relative.startsWith(`..${path_1.default.sep}`) && !path_1.default.isAbsolute(relative);
+    });
+    if (!allowed)
+        throw new Error('Codex structured output paths must be within the workspace or runner temp directory.');
+    return outputPath;
+};
+const getRunInputs = () => {
+    const { codexWorkspaceWrite, codexNetworkAccess, codexSessionId, codexOutputSchema, codexOutputFile, resume, resumeScope, sudo } = input_1.inputs;
+    const persistWorkflowSession = resume && (0, context_1.isWorkflowSessionEvent)();
+    if (codexWorkspaceWrite && sudo)
+        throw new Error('Set only one: `codex_workspace_write` or `sudo`.');
+    if (codexNetworkAccess && !codexWorkspaceWrite)
+        throw new Error('`codex_network_access` requires `codex_workspace_write`.');
+    if (resume && !persistWorkflowSession && (codexSessionId || codexWorkspaceWrite)) {
+        throw new Error('`resume` with explicit Codex settings requires a scheduled or manually dispatched workflow.');
+    }
+    if (resumeScope && !persistWorkflowSession)
+        throw new Error('`resume_scope` requires workflow session resume.');
+    if (codexSessionId && !SESSION_ID.test(codexSessionId))
+        throw new Error('`codex_session_id` must be a UUID.');
+    if (Boolean(codexOutputSchema) !== Boolean(codexOutputFile)) {
+        throw new Error('Set both `codex_output_schema` and `codex_output_file` for structured Codex output.');
+    }
+    const outputSchema = codexOutputSchema ? resolveOutputPath(codexOutputSchema) : undefined;
+    const outputFile = codexOutputFile ? resolveOutputPath(codexOutputFile) : undefined;
+    if (outputSchema && outputSchema === outputFile)
+        throw new Error('Codex schema and output paths must differ.');
+    return { codexWorkspaceWrite, codexNetworkAccess, sessionId: codexSessionId?.toLowerCase(), outputSchema, outputFile, persistWorkflowSession };
+};
+const workspaceEnvironment = (networkAccess) => {
+    const names = [
+        'PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'SHELL', 'SYSTEMROOT', 'USERPROFILE', 'TMPDIR',
+        ...(networkAccess ? ['AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN', 'AWS_REGION', 'AWS_DEFAULT_REGION'] : []),
+    ];
+    return Object.fromEntries(names.flatMap((name) => {
+        const value = process.env[name];
+        return value === undefined ? [] : [[name, value]];
+    }));
+};
+const readThreadId = (line) => {
+    try {
+        const event = JSON.parse(line);
+        if (!event || typeof event !== 'object')
+            return;
+        if (!('type' in event) || event.type !== 'thread.started')
+            return;
+        if (!('thread_id' in event) || typeof event.thread_id !== 'string')
+            return;
+        if (!SESSION_ID.test(event.thread_id))
+            return;
+        return event.thread_id.toLowerCase();
+    }
+    catch {
+        return;
+    }
+};
 const bootstrap = async ({ mcpServers }) => {
-    const [resumed] = await Promise.all([
+    getRunInputs();
+    const [restoration] = await Promise.all([
         restoreSession(),
         install(),
         prepareLinuxSandbox(),
     ]);
     writeCodexConfig(mcpServers);
     await login();
-    return { resumed };
+    return restoration;
 };
 exports.bootstrap = bootstrap;
 const teardown = async () => {
@@ -90573,24 +90679,65 @@ const teardown = async () => {
     ]);
 };
 exports.teardown = teardown;
-const run = async (prompt) => {
+const run = async (prompt, { resumed, restoredSessionId } = { resumed: false }) => {
     const { model, reasoningEffort, serviceTier } = (0, exports.parseModelInput)(input_1.inputs.model);
-    const sandbox = input_1.inputs.sudo ? 'danger-full-access' : 'read-only';
+    const { codexWorkspaceWrite, codexNetworkAccess, sessionId, outputSchema, outputFile, persistWorkflowSession } = getRunInputs();
+    const resumeId = restoredSessionId ?? sessionId;
+    const sandbox = codexWorkspaceWrite ? 'workspace-write' : input_1.inputs.sudo ? 'danger-full-access' : 'read-only';
     const execOptions = { input: Buffer.from(prompt, 'utf8') };
-    if (input_1.inputs.sudo) {
-        execOptions.env = { ...process.env, GITHUB_TOKEN: input_1.inputs.githubToken };
-    }
-    await (0, exec_1.runCommand)('codex', [
+    const args = [
         'exec',
         `--sandbox=${sandbox}`,
         ...(model ? [`--model=${model}`] : []),
         ...(reasoningEffort ? [`--config=model_reasoning_effort=${reasoningEffort}`] : []),
         ...(serviceTier ? [`--config=service_tier=${serviceTier}`] : []),
-        '-',
-        'resume',
-        '--last',
-        '--skip-git-repo-check',
-    ], execOptions, 'stderr');
+    ];
+    if (input_1.inputs.sudo) {
+        execOptions.env = { ...process.env, GITHUB_TOKEN: input_1.inputs.githubToken };
+    }
+    if (!codexWorkspaceWrite && !resumeId && !outputSchema && !persistWorkflowSession) {
+        await (0, exec_1.runCommand)('codex', [...args, '-', 'resume', '--last', '--skip-git-repo-check'], execOptions, 'stderr');
+        return;
+    }
+    if (codexWorkspaceWrite) {
+        execOptions.env = workspaceEnvironment(codexNetworkAccess);
+        args.push(`--config=sandbox_workspace_write.network_access=${codexNetworkAccess}`, '--config=sandbox_workspace_write.exclude_tmpdir_env_var=true', '--config=sandbox_workspace_write.exclude_slash_tmp=true');
+    }
+    if (outputSchema && outputFile)
+        args.push('--output-schema', outputSchema, '--output-last-message', outputFile);
+    args.push('--json', '--skip-git-repo-check');
+    if (resumeId)
+        args.push('resume', resumeId);
+    else if (resumed)
+        args.push('resume', '--last');
+    args.push('-');
+    const threadIds = new Set();
+    await (0, exec_1.runCommand)('codex', args, {
+        ...execOptions,
+        listeners: {
+            stdline: (line) => {
+                const threadId = readThreadId(line);
+                if (!threadId || threadIds.has(threadId))
+                    return;
+                threadIds.add(threadId);
+                if (resumeId && resumeId !== threadId)
+                    return;
+                if (threadIds.size === 1)
+                    (0, core_1.setOutput)('codex_session_id', threadId);
+            },
+        },
+    }, 'none');
+    if (threadIds.size !== 1 || (resumeId && !threadIds.has(resumeId))) {
+        throw new Error('Codex did not report the expected session ID.');
+    }
+    if (persistWorkflowSession) {
+        const rollouts = listRollouts(CODEX_SESSIONS_PATH).filter(({ id }) => threadIds.has(id));
+        if (rollouts.length !== 1)
+            throw new Error('Could not find the Codex session rollout to upload.');
+        const artifact = await (0, artifacts_1.uploadWorkflowSession)(CODEX_SESSIONS_PATH, rollouts[0].filePath);
+        (0, core_1.setOutput)('codex_session_artifact_id', artifact.id);
+        (0, core_1.setOutput)('codex_session_artifact_name', artifact.name);
+    }
 };
 exports.run = run;
 
@@ -90688,12 +90835,19 @@ const buildListeners = (stream) => {
     };
 };
 const runCommand = async (command, args, options = {}, stream = 'both') => {
-    const result = await (0, exec_1.getExecOutput)(command, args, {
+    const execOptions = {
         ...options,
         ignoreReturnCode: true,
         silent: true,
-        listeners: buildListeners(stream),
-    });
+        listeners: { ...options.listeners, ...buildListeners(stream) },
+    };
+    if (stream === 'none') {
+        const exitCode = await (0, exec_1.exec)(command, args, execOptions);
+        if (exitCode !== 0)
+            throw new Error(`${command} failed with exit code ${exitCode}.`);
+        return;
+    }
+    const result = await (0, exec_1.getExecOutput)(command, args, execOptions);
     if (result.exitCode !== 0) {
         throw new Error(buildCommandError(command, args, result.stdout, result.stderr, result.exitCode));
     }
@@ -90712,10 +90866,11 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.uploadArtifact = exports.downloadLatestArtifact = exports.normalizeName = void 0;
+exports.uploadWorkflowSession = exports.uploadArtifact = exports.downloadLatestArtifact = exports.getWorkflowSessionScope = exports.normalizeName = void 0;
 const artifact_1 = __nccwpck_require__(97676);
 const glob_1 = __nccwpck_require__(86749);
 const github_1 = __nccwpck_require__(84903);
+const node_crypto_1 = __nccwpck_require__(77598);
 const path_1 = __importDefault(__nccwpck_require__(16928));
 const context_1 = __nccwpck_require__(67015);
 const input_1 = __nccwpck_require__(55404);
@@ -90725,7 +90880,33 @@ exports.normalizeName = normalizeName;
 const getArtifactName = () => {
     return `sudden-agent-${(0, context_1.getSubjectType)()}-${(0, context_1.getIssueNumber)()}-${(0, exports.normalizeName)(github_1.context.workflow)}-${(0, exports.normalizeName)(github_1.context.job)}`;
 };
-const listArtifactsByName = async () => {
+const getWorkflowSessionScope = () => {
+    const { owner, repo } = github_1.context.repo;
+    const { ref, job, workflow } = github_1.context;
+    const workflowRef = process.env.GITHUB_WORKFLOW_REF ?? '';
+    const prefix = `${owner}/${repo}/`;
+    const suffix = `@${ref}`;
+    if (!workflowRef.toLowerCase().startsWith(prefix.toLowerCase()) || !workflowRef.endsWith(suffix)) {
+        throw new Error('Codex session resume requires the current GitHub workflow file and ref.');
+    }
+    const workflowPath = workflowRef.slice(prefix.length, -suffix.length);
+    const headRef = ref.replace(/^refs\/(heads|tags)\//, '');
+    if (!workflowPath.startsWith('.github/workflows/') || !headRef || headRef === ref || !job || !workflow) {
+        throw new Error('Codex session resume requires a named GitHub workflow job on a branch or tag.');
+    }
+    const scope = input_1.inputs.resumeScope;
+    if (scope && !/^[A-Za-z0-9_.-]{1,64}$/.test(scope))
+        throw new Error('Invalid `resume_scope`.');
+    const key = (0, node_crypto_1.createHash)('sha256').update(JSON.stringify([workflowPath, ref, job, scope])).digest('hex').slice(0, 16);
+    return {
+        name: `sudden-agent-workflow-${(0, exports.normalizeName)(workflow).slice(0, 80)}-${(0, exports.normalizeName)(job).slice(0, 60)}-${key}`,
+        workflowPath,
+        ref,
+        headRef,
+    };
+};
+exports.getWorkflowSessionScope = getWorkflowSessionScope;
+const listArtifactsByName = async (name) => {
     const { owner, repo } = github_1.context.repo;
     const perPage = 100;
     const fetchPage = async (page) => {
@@ -90734,7 +90915,7 @@ const listArtifactsByName = async () => {
             repo,
             per_page: perPage,
             page,
-            name: getArtifactName(),
+            name,
         });
         if (page * perPage >= data.total_count)
             return data.artifacts;
@@ -90742,26 +90923,48 @@ const listArtifactsByName = async () => {
     };
     return fetchPage(1);
 };
-const getLatestArtifact = async () => {
-    const artifacts = await listArtifactsByName();
-    const candidates = artifacts.filter((artifact) => !artifact.expired);
-    return candidates.reduce((latest, artifact) => {
-        if (!latest) {
-            return artifact;
-        }
-        const latestTime = latest.created_at ? Date.parse(latest.created_at) : 0;
-        const artifactTime = artifact.created_at ? Date.parse(artifact.created_at) : 0;
-        return artifactTime > latestTime ? artifact : latest;
-    }, null);
-};
-const downloadLatestArtifact = async (downloadPath) => {
+const artifactIsFromWorkflow = async (artifact, scope) => {
+    const producer = artifact.workflow_run;
+    if (!producer?.id || producer.head_branch !== scope.headRef)
+        return false;
+    if (producer.head_repository_id !== producer.repository_id)
+        return false;
     const { owner, repo } = github_1.context.repo;
-    const latest = await getLatestArtifact();
+    const { data: run } = await (0, octokit_1.getOctokit)().rest.actions.getWorkflowRun({ owner, repo, run_id: producer.id });
+    if (!(0, context_1.isWorkflowSessionEvent)(run.event))
+        return false;
+    if (run.head_branch !== scope.headRef || run.head_repository?.id !== producer.repository_id)
+        return false;
+    if (run.repository.id !== producer.repository_id)
+        return false;
+    return [scope.workflowPath, `${scope.workflowPath}@${scope.ref}`, `${scope.workflowPath}@${scope.headRef}`].includes(run.path);
+};
+const getLatestArtifact = async (scope) => {
+    const name = scope?.name ?? getArtifactName();
+    const artifacts = await listArtifactsByName(name);
+    const time = (artifact) => artifact.created_at ? Date.parse(artifact.created_at) : 0;
+    const candidates = artifacts.filter((artifact) => !artifact.expired).sort((a, b) => time(b) - time(a) || (scope ? b.id - a.id : 0));
+    if (!scope)
+        return candidates[0] ?? null;
+    for (const artifact of candidates) {
+        if (artifact.name !== name)
+            continue;
+        if (await artifactIsFromWorkflow(artifact, scope))
+            return artifact;
+    }
+    return null;
+};
+const downloadLatestArtifact = async (downloadPath, scope) => {
+    const { owner, repo } = github_1.context.repo;
+    const latest = await getLatestArtifact(scope);
     const workflowRunId = latest?.workflow_run?.id;
     if (!latest)
         return null;
     if (!workflowRunId)
         throw new Error('Latest artifact missing workflow run id.');
+    if (scope && workflowRunId === github_1.context.runId) {
+        throw new Error('This run already saved a Codex session artifact. Start a fresh workflow run to resume it.');
+    }
     await new artifact_1.DefaultArtifactClient().downloadArtifact(latest.id, {
         path: downloadPath,
         findBy: {
@@ -90779,6 +90982,14 @@ const uploadArtifact = async (rootDirectory) => {
     await new artifact_1.DefaultArtifactClient().uploadArtifact(getArtifactName(), await globber.glob(), rootDirectory);
 };
 exports.uploadArtifact = uploadArtifact;
+const uploadWorkflowSession = async (rootDirectory, rollout) => {
+    const { name } = (0, exports.getWorkflowSessionScope)();
+    const { id } = await new artifact_1.DefaultArtifactClient().uploadArtifact(name, [rollout], rootDirectory);
+    if (!id)
+        throw new Error('GitHub did not confirm the Codex session artifact upload.');
+    return { id, name };
+};
+exports.uploadWorkflowSession = uploadWorkflowSession;
 
 
 /***/ }),
@@ -90832,7 +91043,7 @@ exports.postErrorComment = postErrorComment;
 "use strict";
 
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.isPrivateRepo = exports.getIssueNumber = exports.isIssueOrPullRequest = exports.getSubjectType = void 0;
+exports.isPrivateRepo = exports.getIssueNumber = exports.isWorkflowSessionEvent = exports.isIssueOrPullRequest = exports.getSubjectType = void 0;
 const github_1 = __nccwpck_require__(84903);
 const getSubjectType = () => {
     const { issue, pull_request } = github_1.context.payload;
@@ -90845,6 +91056,8 @@ const getSubjectType = () => {
 exports.getSubjectType = getSubjectType;
 const isIssueOrPullRequest = () => Boolean(github_1.context.payload.issue || github_1.context.payload.pull_request);
 exports.isIssueOrPullRequest = isIssueOrPullRequest;
+const isWorkflowSessionEvent = (event = github_1.context.eventName) => event === 'schedule' || event === 'workflow_dispatch';
+exports.isWorkflowSessionEvent = isWorkflowSessionEvent;
 const getIssueNumber = () => {
     const { issue, pull_request } = github_1.context.payload;
     if (issue?.number)
@@ -90954,6 +91167,24 @@ exports.inputs = {
     },
     get resume() {
         return (0, core_1.getInput)('resume').toLowerCase() === 'true';
+    },
+    get resumeScope() {
+        return (0, core_1.getInput)('resume_scope') || undefined;
+    },
+    get codexSessionId() {
+        return (0, core_1.getInput)('codex_session_id') || undefined;
+    },
+    get codexOutputSchema() {
+        return (0, core_1.getInput)('codex_output_schema') || undefined;
+    },
+    get codexOutputFile() {
+        return (0, core_1.getInput)('codex_output_file') || undefined;
+    },
+    get codexWorkspaceWrite() {
+        return (0, core_1.getInput)('codex_workspace_write').toLowerCase() === 'true';
+    },
+    get codexNetworkAccess() {
+        return (0, core_1.getInput)('codex_network_access').toLowerCase() === 'true';
     },
     get sudo() {
         return (0, core_1.getInput)('sudo').toLowerCase() === 'true';
@@ -173208,6 +173439,20 @@ const security_1 = __nccwpck_require__(89000);
 const input_1 = __nccwpck_require__(55404);
 const main = async () => {
     try {
+        if (input_1.inputs.codexWorkspaceWrite) {
+            const prompt = input_1.inputs.prompt;
+            if (!prompt)
+                throw new Error('Set `prompt` for Codex workspace-write runs.');
+            const agent = await (0, agents_1.getAgent)();
+            try {
+                const restoration = await agent.bootstrap({ mcpServers: [] });
+                await agent.run(prompt, restoration);
+            }
+            finally {
+                await Promise.allSettled([agent.teardown()]);
+            }
+            return;
+        }
         const mcpServers = [];
         const [trustedCollaborators, tokenActor, agent] = await Promise.all([
             (0, security_1.fetchTrustedCollaborators)(),
@@ -173222,10 +173467,14 @@ const main = async () => {
             if (!input_1.inputs.sudo) {
                 mcpServers.push(await mcp_1.githubMcpServer.start());
             }
-            const { resumed } = await agent.bootstrap({
+            const restoration = await agent.bootstrap({
                 mcpServers,
             });
-            await agent.run((0, prompt_1.buildPrompt)({ resumed, trustedCollaborators, tokenActor }));
+            await agent.run((0, prompt_1.buildPrompt)({
+                resumed: restoration.resumed && (0, context_1.isIssueOrPullRequest)(),
+                trustedCollaborators,
+                tokenActor,
+            }), restoration);
         }
         finally {
             await Promise.allSettled([
@@ -173237,7 +173486,7 @@ const main = async () => {
     catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         (0, core_1.setFailed)(`sudden-agent failed: ${message}`);
-        if ((0, context_1.isIssueOrPullRequest)()) {
+        if (!input_1.inputs.codexWorkspaceWrite && (0, context_1.isIssueOrPullRequest)()) {
             await (0, comment_1.postErrorComment)();
         }
     }

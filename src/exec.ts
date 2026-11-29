@@ -1,7 +1,7 @@
-import { getExecOutput } from '@actions/exec';
+import { exec, getExecOutput } from '@actions/exec';
 import type { ExecListeners, ExecOptions } from '@actions/exec';
 
-type StreamMode = 'stdout' | 'stderr' | 'both';
+type StreamMode = 'stdout' | 'stderr' | 'both' | 'none';
 
 const buildCommandError = (
   command: string,
@@ -30,12 +30,20 @@ export const runCommand = async (
   options: ExecOptions = {},
   stream: StreamMode = 'both',
 ): Promise<void> => {
-  const result = await getExecOutput(command, args, {
+  const execOptions = {
     ...options,
     ignoreReturnCode: true,
     silent: true,
-    listeners: buildListeners(stream),
-  });
+    listeners: { ...options.listeners, ...buildListeners(stream) },
+  };
+
+  if (stream === 'none') {
+    const exitCode = await exec(command, args, execOptions);
+    if (exitCode !== 0) throw new Error(`${command} failed with exit code ${exitCode}.`);
+    return;
+  }
+
+  const result = await getExecOutput(command, args, execOptions);
 
   if (result.exitCode !== 0) {
     throw new Error(buildCommandError(command, args, result.stdout, result.stderr, result.exitCode));

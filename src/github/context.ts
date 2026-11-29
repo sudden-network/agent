@@ -11,6 +11,8 @@ export const getSubjectType = (): 'issue' | 'pr' => {
 
 export const isIssueOrPullRequest = () => Boolean(context.payload.issue || context.payload.pull_request);
 
+export const isWorkflowSessionEvent = (event = context.eventName) => event === 'schedule' || event === 'workflow_dispatch';
+
 export const getIssueNumber = (): number => {
   const { issue, pull_request } = context.payload;
 

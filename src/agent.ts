@@ -5,11 +5,12 @@ export interface BootstrapOptions {
 }
 
 export interface BootstrapResult {
-  resumed: boolean
+  resumed: boolean;
+  restoredSessionId?: string;
 }
 
 export interface Agent {
   bootstrap: (options: BootstrapOptions) => Promise<BootstrapResult>;
-  run: (prompt: string) => Promise<void>;
+  run: (prompt: string, options?: BootstrapResult) => Promise<void>;
   teardown: () => Promise<void>;
 }
